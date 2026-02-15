@@ -1,0 +1,667 @@
+/* Enhanced app: icons (SVG data), airports, enemies, fighters, loading overlay, improved selection */
+const canvas = document.getElementById('radar');
+const ctx = canvas.getContext('2d');
+// status helper shown in HUD and console
+const _statusEl = document.getElementById && document.getElementById('info');
+function setStatus(msg){ try{ if(_statusEl) _statusEl.textContent = msg; }catch(e){} console.log('[MiniATC] '+msg); }
+setStatus('Initialisation...');
+window.addEventListener('error', ev=>{ console.error(ev.error||ev.message); try{ if(_statusEl) _statusEl.textContent = 'Erreur: '+(ev.error?.message||ev.message); }catch(e){} }); 
+window.addEventListener('unhandledrejection', ev=>{ console.error('UnhandledRejection', ev.reason); try{ if(_statusEl) _statusEl.textContent = 'Erreur promise: '+(ev.reason?.message||String(ev.reason)); }catch(e){} });
+
+// Notification system
+function showNotification(message, type='info', duration=5000){
+  const notifEl = document.getElementById('notifications');
+  if(!notifEl) return;
+  const notif = document.createElement('div');
+  notif.className = 'notification ' + type;
+  notif.textContent = message;
+  notifEl.appendChild(notif);
+  setTimeout(()=>{
+    notif.style.animation = 'slideIn 0.3s ease reverse';
+    setTimeout(()=>notif.remove(), 300);
+  }, duration);
+}
+// camera for pan (world coordinates) - declared early so resize() can use it
+const cam = {x:0,y:0,zoom:0.4}; // Larger zoom for bigger map view
+let isPanning = false, panLast = null;
+let W, H, cx, cy;
+let _miniatc_loop_started = false;
+function startMainLoop(){ if(!_miniatc_loop_started){ _miniatc_loop_started = true; try{ setStatus('Démarrage boucle'); hideLoading(); requestAnimationFrame(loop); setStatus(''); }catch(e){ console.error(e); setStatus('Erreur au démarrage: '+(e.message||e)); } } }
+function resize(){
+  const dpr = window.devicePixelRatio || 1;
+  W = canvas.clientWidth = canvas.offsetWidth;
+  H = canvas.clientHeight = canvas.offsetHeight;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  cx = W/2; cy = H/2;
+  // center camera on world center by default (if camera exists)
+  if(typeof cam !== 'undefined'){ cam.x = cx - W/2; cam.y = cy - H/2; }
+  // recompute airports/zones based on new center
+  initAirports(); initZonesAndRoutes();
+}
+
+const entities = []; // planes, fighters, enemies
+const airports = [];
+let showTrajectory = true;
+let last = performance.now();
+function rand(min,max){return Math.random()*(max-min)+min}
+function callsign(){const chars="ABCDEFGHIJKLMNOPQRSTUVWXYZ";return chars[Math.floor(Math.random()*chars.length)]+chars[Math.floor(Math.random()*chars.length)]+Math.floor(rand(10,999)).toString();}
+
+// SVG icon data URLs - Realistic white aircraft logos
+function svgDataURL(svg){ return 'data:image/svg+xml;utf8,'+encodeURIComponent(svg); }
+
+// Realistic aircraft silhouettes in white
+const svgPlane = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 30"><path fill="%23ffffff" d="M5 15 L20 8 L75 8 L90 15 L75 22 L20 22 Z M20 10 L70 10 L85 15 L70 20 L20 20 Z M25 12 L30 12 L30 18 L25 18 Z M35 12 L40 12 L40 18 L35 18 Z"/><circle cx="15" cy="15" r="2" fill="%23ffffff"/><circle cx="85" cy="15" r="2" fill="%23ffffff"/></svg>');
+const svgFighter = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 30"><path fill="%23ff4444" d="M10 15 L25 5 L70 5 L85 15 L70 25 L25 25 Z M25 8 L65 8 L80 15 L65 22 L25 22 Z M30 10 L35 10 L35 20 L30 20 Z M40 10 L45 10 L45 20 L40 20 Z"/><circle cx="20" cy="15" r="2" fill="%23ff4444"/><circle cx="80" cy="15" r="2" fill="%23ff4444"/></svg>');
+const svgEnemy = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="45" fill="%23ff2d55" stroke="%23ffffff" stroke-width="3"/><path fill="%23ffffff" d="M30 50 L50 30 L70 50 L50 70 Z"/></svg>');
+const svgAirport = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="4" rx="1" fill="%232dd4bf"/></svg>');
+
+// Realistic model-specific aircraft in white
+const svgA320 = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><path fill="%23ffffff" d="M10 20 L25 12 L85 12 L100 20 L85 28 L25 28 Z M25 14 L80 14 L95 20 L80 26 L25 26 Z M30 16 L35 16 L35 24 L30 24 Z M40 16 L45 16 L45 24 L40 24 Z M50 16 L55 16 L55 24 L50 24 Z M60 16 L65 16 L65 24 L60 24 Z M70 16 L75 16 L75 24 L70 24 Z"/><circle cx="20" cy="20" r="2.5" fill="%23ffffff"/><circle cx="100" cy="20" r="2.5" fill="%23ffffff"/></svg>');
+const svgB737 = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><path fill="%23ffffff" d="M8 20 L22 11 L88 11 L102 20 L88 29 L22 29 Z M22 13 L85 13 L99 20 L85 27 L22 27 Z M28 15 L32 15 L32 25 L28 25 Z M38 15 L42 15 L42 25 L38 25 Z M48 15 L52 15 L52 25 L48 25 Z M58 15 L62 15 L62 25 L58 25 Z M68 15 L72 15 L72 25 L68 25 Z M78 15 L82 15 L82 25 L78 25 Z"/><circle cx="18" cy="20" r="2.5" fill="%23ffffff"/><circle cx="102" cy="20" r="2.5" fill="%23ffffff"/></svg>');
+const svgE195 = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 35"><path fill="%23ffffff" d="M8 17.5 L20 10 L70 10 L82 17.5 L70 25 L20 25 Z M20 12 L68 12 L80 17.5 L68 23 L20 23 Z M25 14 L30 14 L30 21 L25 21 Z M35 14 L40 14 L40 21 L35 21 Z M45 14 L50 14 L50 21 L45 21 Z M55 14 L60 14 L60 21 L55 21 Z"/><circle cx="15" cy="17.5" r="2" fill="%23ffffff"/><circle cx="85" cy="17.5" r="2" fill="%23ffffff"/></svg>');
+const svgA321 = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 130 40"><path fill="%23ffffff" d="M10 20 L26 11 L94 11 L110 20 L94 29 L26 29 Z M26 13 L90 13 L106 20 L90 27 L26 27 Z M32 15 L37 15 L37 25 L32 25 Z M42 15 L47 15 L47 25 L42 25 Z M52 15 L57 15 L57 25 L52 25 Z M62 15 L67 15 L67 25 L62 25 Z M72 15 L77 15 L77 25 L72 25 Z M82 15 L87 15 L87 25 L82 25 Z"/><circle cx="20" cy="20" r="2.5" fill="%23ffffff"/><circle cx="110" cy="20" r="2.5" fill="%23ffffff"/></svg>');
+// Transport/Cargo planes
+const svgCargo = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 45"><path fill="%23ffffff" d="M8 22.5 L22 10 L88 10 L102 22.5 L88 35 L22 35 Z M22 13 L85 13 L99 22.5 L85 32 L22 32 Z M28 16 L32 16 L32 29 L28 29 Z M38 16 L42 16 L42 29 L38 29 Z M48 16 L52 16 L52 29 L48 29 Z M58 16 L62 16 L62 29 L58 29 Z M68 16 L72 16 L72 29 L68 29 Z M78 16 L82 16 L82 29 L78 29 Z"/><circle cx="18" cy="22.5" r="2.5" fill="%23ffffff"/><circle cx="102" cy="22.5" r="2.5" fill="%23ffffff"/></svg>');
+const svgA330 = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 140 45"><path fill="%23ffffff" d="M10 22.5 L28 10 L102 10 L120 22.5 L102 35 L28 35 Z M28 13 L98 13 L116 22.5 L98 32 L28 32 Z M34 16 L39 16 L39 29 L34 29 Z M44 16 L49 16 L49 29 L44 29 Z M54 16 L59 16 L59 29 L54 29 Z M64 16 L69 16 L69 29 L64 29 Z M74 16 L79 16 L79 29 L74 29 Z M84 16 L89 16 L89 29 L84 29 Z"/><circle cx="22" cy="22.5" r="3" fill="%23ffffff"/><circle cx="118" cy="22.5" r="3" fill="%23ffffff"/></svg>');
+const svgB777 = svgDataURL('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 150 45"><path fill="%23ffffff" d="M10 22.5 L30 9 L110 9 L130 22.5 L110 36 L30 36 Z M30 12 L108 12 L128 22.5 L108 33 L30 33 Z M36 15 L42 15 L42 30 L36 30 Z M48 15 L54 15 L54 30 L48 30 Z M60 15 L66 15 L66 30 L60 30 Z M72 15 L78 15 L78 30 L72 30 Z M84 15 L90 15 L90 30 L84 30 Z M96 15 L102 15 L102 30 L96 30 Z"/><circle cx="24" cy="22.5" r="3" fill="%23ffffff"/><circle cx="126" cy="22.5" r="3" fill="%23ffffff"/></svg>');
+
+const imgPlane = new Image(); imgPlane.src = svgPlane;
+const imgFighter = new Image(); imgFighter.src = svgFighter;
+const imgEnemy = new Image(); imgEnemy.src = svgEnemy;
+const imgAirport = new Image(); imgAirport.src = svgAirport;
+const imgCargo = new Image(); imgCargo.src = svgCargo;
+const imgA330 = new Image(); imgA330.src = svgA330;
+const imgB777 = new Image(); imgB777.src = svgB777;
+
+// stylized world map SVG as background (low-detail, abstract continents)
+const svgWorld = svgDataURL(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400">
+  <rect width="100%" height="100%" fill="none"/>
+  <g fill="%231c3a4a" opacity="0.55">
+    <path d="M120 140c30-20 80-40 140-30 40 7 90 35 120 20 20-10 40-40 80-46 30-5 70 6 100 22 18 10 32 30 40 50 12 30 4 70-18 92-28 28-76 36-120 30-46-6-92-30-140-30-46 0-86 18-124 6-28-9-44-34-42-64 2-24 10-48 26-62z"/>
+    <path d="M20 260c20-30 70-50 120-44 34 4 76 28 110 30 40 2 84-14 120-6 36 8 68 36 92 58 22 20 30 46 26 76-6 46-56 74-102 80-46 6-98-6-140-24-40-16-82-44-120-74-30-24-54-58-56-96-1-16 2-30 12-36z"/>
+    <path d="M480 40c60 6 120 36 170 70 40 28 70 66 82 106 10 34 2 76-20 104-28 36-78 54-124 52-40-2-84-22-120-44-34-20-68-48-92-82-22-30-28-70-10-104 18-34 56-64 134-102z"/>
+  </g>
+  <g fill="%23dbeff7" opacity="0.07">
+    <circle cx="200" cy="100" r="6" />
+    <circle cx="420" cy="220" r="6" />
+    <circle cx="560" cy="70" r="6" />
+  </g>
+</svg>`);
+const imgWorldMap = new Image(); imgWorldMap.src = svgWorld;
+
+function spawnPlane(type='civil', x=null, y=null, hdg=null){
+  const angle = rand(0,Math.PI*2);
+  const r = Math.max(W,H)/1.2 + 200; // Even larger spawn radius for bigger map
+  const px = x!==null? x : cx + Math.cos(angle)*r;
+  const py = y!==null? y : cy + Math.sin(angle)*r;
+  const phd = hdg!==null? hdg : ((angle + Math.PI) % (Math.PI*2));
+  const base = {id:Date.now().toString(36)+Math.floor(Math.random()*1000),call:callsign(),x:px,y:py,hdg:phd,spd:rand(80,220),alt:rand(2000,36000),selected:false,type:type};
+  
+  // Find nearest airport for origin
+  let nearestOrigin = null; let dminOrigin = Infinity;
+  for(let a of airports){ const d = Math.hypot(a.x-px, a.y-py); if(d<dminOrigin){ dminOrigin=d; nearestOrigin=a; } }
+  base.origin = nearestOrigin ? nearestOrigin.name : 'Inconnu';
+  
+  // Pick random destination airport
+  if(airports.length > 0){
+    const destIndex = Math.floor(Math.random() * airports.length);
+    base.destination = airports[destIndex].name;
+  } else {
+    base.destination = 'Inconnu';
+  }
+  
+  // Airlines list
+  const airlines = ['Air France', 'Lufthansa', 'British Airways', 'Emirates', 'KLM', 'Iberia', 'Swiss', 'Austrian', 'SAS', 'TAP', 'Alitalia', 'Aegean'];
+  
+  // assign model and tweak speeds
+  if(type==='fighter'){ 
+    base.spd = 380; 
+    base.targetId = null; 
+    base.model = 'F-16'; 
+    base.img = svgFighter;
+    base.origin = 'Base Militaire';
+    base.destination = 'Patrouille';
+    base.passengers = 0;
+    base.weight = '12 t';
+    base.airline = 'Armée de l\'Air';
+    base.fuel = Math.round(rand(60, 100)) + '%';
+  }
+  else if(type==='enemy'){ 
+    base.spd = rand(160,300); 
+    base.model = 'Unknown'; 
+    base.img = svgEnemy;
+    base.origin = 'Inconnu';
+    base.destination = 'Inconnu';
+    base.passengers = '?';
+    base.weight = '?';
+    base.airline = 'Inconnu';
+    base.fuel = '?';
+  }
+  else if(type==='cargo' || type==='transport'){ 
+    base.spd = rand(140,200); // Cargo planes are slower
+    base.alt = rand(18000,30000); // Usually fly lower
+    const cargoModels = ['Cargo','A330F','B777F'];
+    base.model = cargoModels[Math.floor(Math.random()*cargoModels.length)];
+    if(base.model==='Cargo') base.img = svgCargo;
+    else if(base.model==='A330F') base.img = svgA330;
+    else if(base.model==='B777F') base.img = svgB777;
+    else base.img = svgCargo;
+    
+    // Cargo specific data
+    if(base.model==='A330F'){ base.passengers = 0; base.weight = Math.round(rand(45, 70)) + ' t'; }
+    else if(base.model==='B777F'){ base.passengers = 0; base.weight = Math.round(rand(100, 140)) + ' t'; }
+    else { base.passengers = 0; base.weight = Math.round(rand(20, 50)) + ' t'; }
+    base.airline = airlines[Math.floor(Math.random()*airlines.length)] + ' Cargo';
+    base.fuel = Math.round(rand(40, 90)) + '%';
+  }
+  else { // civil passenger
+    const civilModels = ['A320','B737','E195','A321','A330','B777'];
+    base.model = civilModels[Math.floor(Math.random()*civilModels.length)];
+    // pick model-specific SVG
+    if(base.model==='A320') base.img = svgA320;
+    else if(base.model==='B737') base.img = svgB737;
+    else if(base.model==='E195') base.img = svgE195;
+    else if(base.model==='A321') base.img = svgA321;
+    else if(base.model==='A330') base.img = svgA330;
+    else if(base.model==='B777') base.img = svgB777;
+    else base.img = svgPlane;
+    
+    // Passenger and weight data by model
+    if(base.model==='A320'){ base.passengers = Math.round(rand(120, 180)); base.weight = Math.round(rand(35, 50)) + ' t'; }
+    else if(base.model==='B737'){ base.passengers = Math.round(rand(130, 190)); base.weight = Math.round(rand(40, 55)) + ' t'; }
+    else if(base.model==='E195'){ base.passengers = Math.round(rand(100, 120)); base.weight = Math.round(rand(25, 35)) + ' t'; }
+    else if(base.model==='A321'){ base.passengers = Math.round(rand(180, 240)); base.weight = Math.round(rand(50, 65)) + ' t'; }
+    else if(base.model==='A330'){ base.passengers = Math.round(rand(250, 350)); base.weight = Math.round(rand(120, 150)) + ' t'; }
+    else if(base.model==='B777'){ base.passengers = Math.round(rand(300, 450)); base.weight = Math.round(rand(150, 200)) + ' t'; }
+    else { base.passengers = Math.round(rand(100, 200)); base.weight = Math.round(rand(30, 60)) + ' t'; }
+    
+    base.airline = airlines[Math.floor(Math.random()*airlines.length)];
+    base.fuel = Math.round(rand(50, 95)) + '%';
+  }
+  
+  // record spawn time to avoid immediate interception on spawn
+  base._spawnTime = performance.now();
+  entities.push(base);
+}
+
+function spawnAirport(x,y,name){ airports.push({x,y,name,r:28}); }
+
+// define a set of cities and countries (for background map-like look) - enlarged for bigger map
+const countries = [
+  {x: -400, y: -160, w: 720, h: 440, name: 'Pays A', color: 'rgba(20,60,100,0.18)'},
+  {x: 80, y: 120, w: 840, h: 520, name: 'Pays B', color: 'rgba(40,30,70,0.14)'},
+  {x: -680, y: 240, w: 480, h: 320, name: 'Pays C', color: 'rgba(60,40,20,0.08)'},
+  {x: 600, y: -200, w: 600, h: 380, name: 'Pays D', color: 'rgba(30,50,80,0.15)'}
+];
+
+// cities computed relative to current canvas center (cx, cy) - more cities for larger map
+function getCities(){
+  return [
+    {x: cx - 320, y: cy - 180, name: 'Ville Nord'},
+    {x: cx + 240, y: cy + 160, name: 'Ville Sud'},
+    {x: cx - 120, y: cy + 280, name: 'Ville Est'},
+    {x: cx + 440, y: cy - 80, name: 'Ville Ouest'},
+    {x: cx - 400, y: cy + 100, name: 'Ville Centre-Est'},
+    {x: cx + 300, y: cy - 200, name: 'Ville Centre-Ouest'}
+  ];
+}
+
+// Create airports based on cities so there are more airports - more airports for larger map
+function initAirports(){
+  airports.length = 0;
+  // core/central airports (major hubs)
+  spawnAirport(cx - 240, cy - 160, 'FX-ONE');
+  spawnAirport(cx + 280, cy + 120, 'FX-TWO');
+  spawnAirport(cx, cy, 'FX-HUB');
+  spawnAirport(cx - 500, cy + 200, 'FX-CARGO');
+  // city airports
+  for(const c of getCities()){ spawnAirport(c.x, c.y, 'APT '+c.name.replace(/\s+/g,'')); }
+}
+initAirports();
+
+// Airspace zones and routes (recomputed on resize) - waypoints for ATC
+const zones = [];
+const routes = [];
+const waypoints = [];
+function initZonesAndRoutes(){
+  zones.length = 0; routes.length = 0; waypoints.length = 0;
+  // Larger control zones for bigger map
+  zones.push({x:cx, y:cy-80, r:320, name:'CTR PRINCIPAL', color:'rgba(45,212,191,0.08)'});
+  zones.push({x:cx+360, y:cy+160, r:220, name:'TMA EST', color:'rgba(255,90,90,0.06)'});
+  zones.push({x:cx-400, y:cy+200, r:200, name:'TMA CARGO', color:'rgba(255,165,0,0.06)'});
+  // add city zones for realism
+  for(const c of getCities()){ zones.push({x:c.x, y:c.y, r:120, name: c.name+' CTR', color:'rgba(200,220,255,0.05)'}); }
+  // Flight routes (airways)
+  routes.push([{x:cx-440,y:cy+20},{x:cx-120,y:cy-80},{x:cx+80,y:cy-40},{x:cx+320,y:cy+120}]);
+  routes.push([{x:cx-500,y:cy+200},{x:cx-200,y:cy+100},{x:cx+100,y:cy+60},{x:cx+400,y:cy+180}]);
+  routes.push([{x:cx-300,y:cy-200},{x:cx,y:cy-100},{x:cx+200,y:cy-60},{x:cx+500,y:cy+40}]);
+  // Waypoints for navigation
+  waypoints.push({x:cx-300, y:cy-150, name:'WPT1'});
+  waypoints.push({x:cx+200, y:cy+100, name:'WPT2'});
+  waypoints.push({x:cx-100, y:cy+200, name:'WPT3'});
+  waypoints.push({x:cx+350, y:cy-100, name:'WPT4'});
+  waypoints.push({x:cx, y:cy, name:'WPT5'});
+}
+initZonesAndRoutes();
+
+// now that `airports` and `zones` are defined above, register resize handler
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', ()=>{ setTimeout(resize,120); });
+resize();
+
+function update(dt){
+  // entity behavior
+  for(let i=entities.length-1;i>=0;i--){
+    const p = entities[i];
+    // maintain trajectory history
+    p.history = p.history || [];
+    if((p._histTimer||0) <= 0){ p.history.push({x:p.x,y:p.y}); if(p.history.length>120) p.history.shift(); p._histTimer = 200; } else p._histTimer -= dt;
+
+    if(p.type==='fighter' && p.targetId){
+      const target = entities.find(e=>e.id===p.targetId);
+      if(!target){ entities.splice(i,1); continue; }
+      // follow-behind behavior: aim for point behind the target
+      const followDist = 80;
+      const behindX = target.x - Math.cos(target.hdg)*followDist;
+      const behindY = target.y - Math.sin(target.hdg)*followDist;
+      const dx = behindX - p.x, dy = behindY - p.y; const dist = Math.hypot(dx,dy);
+      const desired = Math.atan2(dy,dx);
+      // smooth heading
+      let diff = desired - p.hdg; while(diff>Math.PI) diff-=Math.PI*2; while(diff<-Math.PI) diff+=Math.PI*2; p.hdg += diff*0.12;
+      const speed = p.spd*(dt/1000)/2.5;
+      p.x += Math.cos(p.hdg)*speed; p.y += Math.sin(p.hdg)*speed;
+      // Fighters now only follow - they don't destroy automatically
+      // Destruction must be done manually via the Destroy button
+      // Mark target as being tracked
+      if(!target._beingTracked){
+        target._beingTracked = true;
+        target._trackedBy = p.id;
+      }
+    } else {
+      // normal movement for civil/enemy
+      // if returning to airport, steer to nearest airport
+      if(p.returning){ let nearest=null; let dmin=Infinity; for(let a of airports){ const d=Math.hypot(a.x-p.x,a.y-p.y); if(d<dmin){dmin=d;nearest=a;} } if(nearest){ p.hdg = Math.atan2(nearest.y-p.y, nearest.x-p.x); if(dmin<18){ p.returning=false; p.spd = Math.max(60, p.spd*0.8); } } }
+      const speed = (p.spd*(dt/1000)/2.5) || 0;
+      p.x += Math.cos(p.hdg)*speed; p.y += Math.sin(p.hdg)*speed;
+      
+      // Check for crashes - collisions with other planes
+      for(let j=0; j<entities.length; j++){
+        if(i===j || entities[j].type==='fighter' && entities[j].targetId) continue;
+        const other = entities[j];
+        const dist = Math.hypot(p.x-other.x, p.y-other.y);
+        // Check if same altitude (within 2000ft)
+        const altDiff = Math.abs(p.alt - other.alt);
+        if(dist < 25 && altDiff < 2000 && !p._crashed && !other._crashed){
+          // CRASH! Both planes crash
+          p._crashed = true;
+          other._crashed = true;
+          p._crashTime = performance.now();
+          other._crashTime = performance.now();
+          showNotification('💥 COLLISION: ' + p.call + ' et ' + other.call, 'warning', 5000);
+          // Remove both planes after a short delay
+          setTimeout(()=>{
+            const idx1 = entities.indexOf(p); if(idx1>=0) entities.splice(idx1,1);
+            const idx2 = entities.indexOf(other); if(idx2>=0) entities.splice(idx2,1);
+          }, 2000);
+        }
+      }
+      
+      // Random mechanical failure (very rare - 0.001% chance per frame, much less frequent)
+      if(!p._crashed && Math.random() < 0.00001 && p.type !== 'fighter' && p.type !== 'enemy'){
+        p._crashed = true;
+        p._crashTime = performance.now();
+        p._crashReason = 'Panne mécanique';
+        showNotification('⚠️ CRASH: ' + p.call + ' - ' + p._crashReason, 'warning', 5000);
+        setTimeout(()=>{
+          const idx = entities.indexOf(p); if(idx>=0) entities.splice(idx,1);
+        }, 3000);
+      }
+      
+      // Larger bounds for bigger map
+      if(p.x<-2000||p.x>W+2000||p.y<-2000||p.y>H+2000){ entities.splice(i,1); }
+    }
+  }
+}
+
+function drawBackgroundScreen(){
+  ctx.clearRect(0,0,W,H);
+  // richer background gradient
+  const grad = ctx.createLinearGradient(0,0,0,H); grad.addColorStop(0,'#04101d'); grad.addColorStop(1,'#071428');
+  ctx.fillStyle = grad; ctx.fillRect(0,0,W,H);
+  // draw simple country blocks as an abstract map background
+  ctx.save(); ctx.translate(-cam.x, -cam.y);
+  // draw world map image behind everything (if loaded) - larger for bigger view
+  try{
+    const mapW = Math.max(W,H) * 3.5; const mapH = mapW * 0.5;
+    ctx.globalAlpha = 0.9;
+    ctx.drawImage(imgWorldMap, cx - mapW/2, cy - mapH/2, mapW, mapH);
+    ctx.globalAlpha = 1.0;
+  }catch(e){}
+  for(const c of countries){ ctx.fillStyle = c.color; ctx.fillRect(c.x, c.y, c.w, c.h); ctx.strokeStyle = 'rgba(255,255,255,0.02)'; ctx.strokeRect(c.x, c.y, c.w, c.h); ctx.fillStyle = 'rgba(230,242,255,0.04)'; ctx.font='11px system-ui'; ctx.fillText(c.name, c.x+8, c.y+14); }
+  // draw city dots
+  for(const c of getCities()){ ctx.beginPath(); ctx.fillStyle='rgba(255,230,180,0.9)'; ctx.arc(c.x, c.y, 5,0,Math.PI*2); ctx.fill(); ctx.fillStyle='rgba(230,242,255,0.9)'; ctx.font='12px system-ui'; ctx.fillText(c.name, c.x + 10, c.y + 4); }
+  ctx.restore();
+  // subtle grid - larger spacing for bigger map
+  ctx.strokeStyle = 'rgba(255,255,255,0.02)'; ctx.lineWidth = 1;
+  const g = 60; // Larger grid spacing
+  for(let x = - (cam.x % g); x < W; x += g){ ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+  for(let y = - (cam.y % g); y < H; y += g){ ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+}
+
+function drawRadar(){
+  // draw zones (world coordinates assumed)
+  // draw zones
+  zones.forEach(z=>{
+    ctx.beginPath(); ctx.arc(z.x,z.y,z.r,0,Math.PI*2);
+    ctx.fillStyle = z.color; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.04)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = 'rgba(230,242,255,0.8)'; ctx.font='13px system-ui'; ctx.fillText(z.name, z.x - 30, z.y - z.r + 20);
+  });
+  // draw route lines (airways)
+  ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(45,212,191,0.25)';
+  routes.forEach(route=>{ 
+    ctx.beginPath(); 
+    route.forEach((pt,i)=>{ 
+      if(i===0) ctx.moveTo(pt.x,pt.y); 
+      else ctx.lineTo(pt.x,pt.y); 
+    }); 
+    ctx.stroke();
+    // Draw route labels
+    if(route.length > 1) {
+      const mid = Math.floor(route.length / 2);
+      ctx.fillStyle = 'rgba(45,212,191,0.4)'; ctx.font='10px system-ui';
+      ctx.fillText('AWY', route[mid].x + 5, route[mid].y - 5);
+    }
+  });
+  // draw waypoints
+  waypoints.forEach(wp=>{
+    ctx.beginPath(); ctx.arc(wp.x, wp.y, 4, 0, Math.PI*2);
+    ctx.fillStyle = 'rgba(255,255,0,0.6)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,0,0.8)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,200,0.9)'; ctx.font='11px system-ui';
+    ctx.fillText(wp.name, wp.x + 8, wp.y - 6);
+  });
+  // rings - larger for bigger map
+  ctx.save(); ctx.translate(cx,cy);
+  const maxR = Math.min(W,H)/1.5 - 20;
+  ctx.strokeStyle = 'rgba(200,240,255,0.05)'; ctx.lineWidth = 1;
+  for(let r= maxR; r>0; r-=maxR/4){ ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2); ctx.stroke(); }
+  ctx.restore();
+}
+
+function drawEntities(){
+  // draw airports
+  airports.forEach(a=>{
+    ctx.drawImage(imgAirport, a.x-12, a.y-12, 24,24);
+    ctx.fillStyle = 'rgba(230,242,255,0.8)'; ctx.font='12px system-ui'; ctx.fillText(a.name, a.x+16, a.y+4);
+  });
+  entities.forEach(p=>{
+    const dx = p.x, dy = p.y;
+    // draw trajectory
+    if(showTrajectory && p.history && p.history.length>1){ ctx.beginPath(); ctx.moveTo(p.history[0].x,p.history[0].y); for(let i=1;i<p.history.length;i++){ ctx.lineTo(p.history[i].x,p.history[i].y); } ctx.strokeStyle='rgba(255,255,255,0.06)'; ctx.lineWidth=1; ctx.stroke(); }
+    
+    // Draw crash indicator
+    if(p._crashed){
+      ctx.beginPath(); ctx.arc(dx,dy,35,0,Math.PI*2); ctx.strokeStyle='rgba(255,0,0,0.8)'; ctx.lineWidth=3; ctx.stroke();
+      ctx.fillStyle='rgba(255,0,0,0.9)'; ctx.font='12px system-ui'; ctx.fillText('💥 CRASH', dx-25, dy-25);
+      // Draw explosion effect
+      const timeSinceCrash = performance.now() - (p._crashTime || 0);
+      if(timeSinceCrash < 2000){
+        const alpha = 1 - (timeSinceCrash / 2000);
+        ctx.beginPath(); ctx.arc(dx,dy,20 + timeSinceCrash/50,0,Math.PI*2); ctx.fillStyle=`rgba(255,165,0,${alpha*0.5})`; ctx.fill();
+      }
+    }
+    
+    if(p.selected){ // halo
+      ctx.beginPath(); ctx.arc(dx,dy,26,0,Math.PI*2); ctx.strokeStyle='rgba(255,206,102,0.25)'; ctx.lineWidth=3; ctx.stroke();
+    }
+    if(p.type==='enemy'){
+      ctx.drawImage(imgEnemy, dx-10, dy-10, 20,20);
+      // Draw alert indicator if alerted
+      if(p._alerted){
+        ctx.beginPath(); ctx.arc(dx,dy,28,0,Math.PI*2); ctx.strokeStyle='rgba(255,165,0,0.6)'; ctx.lineWidth=2; ctx.stroke();
+        ctx.fillStyle='rgba(255,165,0,0.9)'; ctx.font='10px system-ui'; ctx.fillText('⚠️ ALERTE', dx-20, dy-18);
+      }
+    } else if(p.type==='fighter'){
+      ctx.save(); ctx.translate(dx,dy); ctx.rotate(p.hdg); ctx.drawImage(imgFighter, -10, -10, 20,20); ctx.restore();
+    } else if(p.type==='cargo' || p.type==='transport'){
+      ctx.save(); ctx.translate(dx,dy); ctx.rotate(p.hdg);
+      // Use preloaded image or create one
+      let cargoImg = imgCargo;
+      if(p.model==='A330F') cargoImg = imgA330;
+      else if(p.model==='B777F') cargoImg = imgB777;
+      ctx.drawImage(cargoImg, -12, -12, 24,24); ctx.restore();
+    } else {
+      ctx.save(); ctx.translate(dx,dy); ctx.rotate(p.hdg); ctx.drawImage(imgPlane, -10, -10, 20,20); ctx.restore();
+    }
+    ctx.fillStyle = p.selected? 'rgba(255,206,102,0.95)' : 'rgba(230,242,255,0.95)'; ctx.font='12px system-ui'; ctx.fillText(p.call, dx+14, dy-6);
+    ctx.fillStyle = 'rgba(230,242,255,0.6)'; ctx.font='11px system-ui'; ctx.fillText(Math.round(p.alt)+' ft', dx+14, dy+8);
+  });
+}
+
+function loop(now){
+  const dt = now - last; last = now;
+  update(dt);
+  
+  drawBackgroundScreen();
+  ctx.save(); ctx.translate(-cam.x, -cam.y);
+  drawRadar();
+  drawEntities();
+  ctx.restore();
+  requestAnimationFrame(loop);
+}
+
+// initial spawning - more variety including transport planes
+for(let i=0;i<4;i++) spawnPlane('civil');
+for(let i=0;i<2;i++) spawnPlane('cargo'); // Add cargo planes
+setInterval(()=>{ if(entities.filter(e=>e.type==='civil').length<10) spawnPlane('civil'); }, 2000);
+setInterval(()=>{ if(entities.filter(e=>e.type==='cargo'||e.type==='transport').length<4) spawnPlane('cargo'); }, 4000);
+// reduce enemy spawn frequency and max count to make game less hostile
+setInterval(()=>{ if(entities.filter(e=>e.type==='enemy').length<2) spawnPlane('enemy'); }, 15000);
+
+// Start the main loop automatically
+startMainLoop();
+
+// UI and interaction
+const info = document.getElementById('info');
+const controls = document.getElementById('controls');
+const selectedDiv = document.getElementById('selected');
+function selectEntity(p){ entities.forEach(x=>x.selected=false); 
+  if(p){ p.selected=true; controls.classList.remove('hidden');
+    selectedDiv.innerHTML = '<strong>'+p.call+'</strong><br>Type: '+(p.type||'civil')+' • ALT: '+Math.round(p.alt)+' ft<br>SPD: '+Math.round(p.spd)+' kt • HDG: '+Math.round((p.hdg*180/Math.PI+360)%360)+'°';
+    // update top-right detailed info
+    try{
+      const panel = document.getElementById('selected-info'); if(panel) panel.classList.remove('hidden');
+      const img = document.getElementById('info-img'); if(img) img.src = p.img || svgPlane;
+      
+      // Get type label
+      let typeLabel = 'Commercial';
+      if(p.type === 'cargo' || p.type === 'transport') typeLabel = 'Cargo/Transport';
+      else if(p.type === 'fighter') typeLabel = 'Avion de Chasse';
+      else if(p.type === 'enemy') typeLabel = 'Avion Suspect';
+      
+      // Get status
+      let status = 'En vol';
+      if(p.returning) status = 'Retour à l\'aéroport';
+      if(p._alerted) status = '⚠️ Alerté';
+      if(p._beingTracked) status = '🛡️ Suivi par chasseur';
+      
+      const callsignEl = document.getElementById('info-callsign'); if(callsignEl) callsignEl.textContent = p.call || '—';
+      const it = document.getElementById('info-type'); if(it) it.textContent = 'Type: ' + typeLabel;
+      const im = document.getElementById('info-model'); if(im) im.textContent = 'Modèle: ' + (p.model||'—');
+      const originEl = document.getElementById('info-origin'); if(originEl) originEl.innerHTML = '<strong>Départ:</strong> ' + (p.origin || 'Inconnu');
+      const destEl = document.getElementById('info-destination'); if(destEl) destEl.innerHTML = '<strong>Destination:</strong> ' + (p.destination || 'Inconnu');
+      const statusEl = document.getElementById('info-status'); if(statusEl) statusEl.innerHTML = '<strong>Statut:</strong> ' + status;
+      const altEl = document.getElementById('info-alt'); if(altEl) altEl.innerHTML = '<strong>Altitude:</strong> ' + Math.round(p.alt) + ' ft';
+      const spdEl = document.getElementById('info-spd'); if(spdEl) spdEl.innerHTML = '<strong>Vitesse:</strong> ' + Math.round(p.spd) + ' kt';
+      const hdgEl = document.getElementById('info-hdg'); if(hdgEl) hdgEl.innerHTML = '<strong>Cap:</strong> ' + Math.round((p.hdg*180/Math.PI+360)%360) + '°';
+      const passEl = document.getElementById('info-passengers'); if(passEl) passEl.innerHTML = '<strong>Passagers:</strong> ' + (p.passengers !== undefined ? p.passengers : '—');
+      const weightEl = document.getElementById('info-weight'); if(weightEl) weightEl.innerHTML = '<strong>Poids:</strong> ' + (p.weight || '—');
+      const airlineEl = document.getElementById('info-airline'); if(airlineEl) airlineEl.innerHTML = '<strong>Compagnie:</strong> ' + (p.airline || '—');
+      const fuelEl = document.getElementById('info-fuel'); if(fuelEl) fuelEl.innerHTML = '<strong>Carburant:</strong> ' + (p.fuel || '—');
+    }catch(e){}
+    info.textContent = ''
+  } else { 
+    controls.classList.add('hidden'); 
+    const panel = document.getElementById('selected-info'); if(panel) panel.classList.add('hidden');
+    info.textContent = 'Tapez un avion pour le sélectionner' 
+  } }
+
+function findEntityAt(x,y){ // x,y are screen coords; convert to world
+  const wx = x + cam.x, wy = y + cam.y;
+  for(let i=entities.length-1;i>=0;i--){ const p=entities[i]; const dx=p.x-wx, dy=p.y-wy; if(Math.hypot(dx,dy)<30) return p; }
+  // airports
+  for(let a of airports){ if(Math.hypot(a.x-wx,a.y-wy) < a.r) return {airport:a}; }
+  return null;
+}
+
+canvas.addEventListener('click', e=>{
+  const rect = canvas.getBoundingClientRect(); const x = e.clientX - rect.left; const y = e.clientY - rect.top;
+  const item = findEntityAt(x,y);
+  if(item && item.airport){ // clicked airport: spawn civilian from there
+    spawnPlane('civil', item.airport.x+20, item.airport.y+6, rand(0,Math.PI*2));
+    info.textContent = 'Avion lancé depuis ' + item.airport.name;
+    setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',1200);
+    return;
+  }
+  selectEntity(item);
+});
+
+// hide top-right info when deselecting via click on empty space
+canvas.addEventListener('click', e=>{
+  const rect = canvas.getBoundingClientRect(); const x = e.clientX - rect.left; const y = e.clientY - rect.top;
+  const item = findEntityAt(x,y);
+  if(!item){ const panel = document.getElementById('selected-info'); if(panel) panel.classList.add('hidden'); }
+});
+
+function commandTurn(deltaDeg){ 
+  const p = entities.find(x=>x.selected); 
+  if(!p) return; 
+  p.hdg += (deltaDeg*Math.PI/180);
+  // If manually controlled, update immediately
+  if(p._manuallyControlled){
+    showNotification('Cap modifié: ' + Math.round((p.hdg*180/Math.PI+360)%360) + '°', 'info', 2000);
+  }
+}
+function commandSpeed(dv){ 
+  const p = entities.find(x=>x.selected); 
+  if(!p) return; 
+  p.spd = Math.max(40, p.spd + dv);
+  // If manually controlled, update immediately
+  if(p._manuallyControlled){
+    showNotification('Vitesse: ' + Math.round(p.spd) + ' kt', 'info', 2000);
+  }
+}
+function commandAlt(dA){ 
+  const p = entities.find(x=>x.selected); 
+  if(!p) return; 
+  p.alt = Math.max(0, p.alt + dA); 
+  selectedDiv.textContent = p.call + ' • ' + Math.round(p.alt)+' ft • '+Math.round(p.spd)+' kt';
+  // If manually controlled, update immediately
+  if(p._manuallyControlled){
+    showNotification('Altitude: ' + Math.round(p.alt) + ' ft', 'info', 2000);
+  }
+}
+
+const _elLeft = document.getElementById('left'); if(_elLeft) _elLeft.addEventListener('click', ()=>commandTurn(-15));
+const _elRight = document.getElementById('right'); if(_elRight) _elRight.addEventListener('click', ()=>commandTurn(15));
+const _elSlow = document.getElementById('slow'); if(_elSlow) _elSlow.addEventListener('click', ()=>commandSpeed(-20));
+const _elFast = document.getElementById('fast'); if(_elFast) _elFast.addEventListener('click', ()=>commandSpeed(20));
+const _elClimb = document.getElementById('climb'); if(_elClimb) _elClimb.addEventListener('click', ()=>commandAlt(1000));
+const _elDesc = document.getElementById('desc'); if(_elDesc) _elDesc.addEventListener('click', ()=>commandAlt(-1000));
+
+// Controls wired to static buttons in the HTML
+const _elDestroy = document.getElementById('destroy'); if(_elDestroy) _elDestroy.addEventListener('click', ()=>{
+  const p = entities.find(x=>x.selected); if(!p) return;
+  // Only allow destruction if a fighter has been dispatched to target this plane
+  if(p.type !== 'fighter'){
+    const fighter = entities.find(e=>e.type==='fighter' && e.targetId===p.id);
+    if(!fighter){ info.textContent = 'Impossible: envoyer d\'abord un avion de chasse'; setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',1200); return; }
+    // if there is a fighter targeting, allow manual destroy (simulate fighter interception)
+    const idx = entities.indexOf(p); if(idx>=0){ entities.splice(idx,1); info.textContent='Cible neutralisée par le chasseur'; setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',1200); }
+    return;
+  }
+  // if selected is a fighter, allow destroying its target or self
+  if(p.type==='fighter' && p.targetId){ const target = entities.find(e=>e.id===p.targetId); if(target){ const ti=entities.indexOf(target); if(ti>=0) entities.splice(ti,1); info.textContent='Cible détruite par le chasseur'; setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',1200); return; } }
+  // otherwise remove the fighter itself
+  const idxf = entities.indexOf(p); if(idxf>=0){ entities.splice(idxf,1); info.textContent='Avion de chasse retiré'; setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',1200); }
+});
+
+const _elAlert = document.getElementById('alert'); if(_elAlert) _elAlert.addEventListener('click', ()=>{
+  const p = entities.find(x=>x.selected); if(!p) return; // command to return to nearest airport
+  let nearest = null; let dmin = Infinity; for(let a of airports){ const d = Math.hypot(a.x-p.x,a.y-p.y); if(d<dmin){ dmin=d; nearest=a; } }
+  if(nearest){ p.returning = true; p.hdg = Math.atan2(nearest.y-p.y, nearest.x-p.x); p.spd = Math.max(60, p.spd*0.8); info.textContent='Ordre: revenir à '+nearest.name; setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',1200); }
+});
+
+const _elDispatch = document.getElementById('dispatch'); if(_elDispatch) _elDispatch.addEventListener('click', ()=>{
+  const p = entities.find(x=>x.selected); if(!p) return; let nearest = null; let dmin = Infinity; for(let a of airports){ const d = Math.hypot(a.x-p.x,a.y-p.y); if(d<dmin){ dmin=d; nearest=a; } }
+  if(nearest){ spawnPlane('fighter', nearest.x+6, nearest.y, Math.atan2(p.y-nearest.y,p.x-nearest.x)); const f = entities[entities.length-1]; f.targetId = p.id; f._mode='escort'; info.textContent='Fighter lancé depuis '+nearest.name; showNotification('Fighter envoyé pour escorter ' + p.call, 'info', 3000); setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',1500); }
+});
+
+// Send controller to alert suspect aircraft
+const _elSendController = document.getElementById('send-controller'); if(_elSendController) _elSendController.addEventListener('click', ()=>{
+  // Find all enemy aircraft
+  const enemies = entities.filter(e => e.type === 'enemy');
+  if(enemies.length === 0){
+    info.textContent = 'Aucun avion suspect détecté';
+    setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',1500);
+    return;
+  }
+  // Alert all enemies
+  enemies.forEach(enemy => {
+    if(!enemy._alerted){
+      enemy._alerted = true;
+      enemy._alertTime = performance.now();
+      showNotification('⚠️ Avion suspect alerté: ' + enemy.call, 'warning', 4000);
+    }
+  });
+  info.textContent = 'Contrôleurs envoyés - ' + enemies.length + ' avion(s) suspect(s) alerté(s)';
+  setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',2000);
+});
+
+const _elTraj = document.getElementById('traj'); if(_elTraj) _elTraj.addEventListener('click', ()=>{ showTrajectory = !showTrajectory; info.textContent = showTrajectory? 'Trajectoires: ON' : 'Trajectoires: OFF'; setTimeout(()=>info.textContent='Tapez un avion pour le sélectionner',900); });
+
+// loading overlay: hide after small delay when images ready
+function hideLoading(){ const L = document.getElementById('loading'); if(L){ try{ L.style.display='none'; }catch(e){} } }
+// Ensure promises are real promises (some browsers may not implement decode)
+const decodes = [imgPlane.decode?.().catch(()=>{}), imgFighter.decode?.().catch(()=>{}), imgEnemy.decode?.().catch(()=>{}), imgAirport.decode?.().catch(()=>{}), imgCargo.decode?.().catch(()=>{}), imgA330.decode?.().catch(()=>{}), imgB777.decode?.().catch(()=>{})].map(p=> p instanceof Promise ? p : Promise.resolve());
+Promise.all(decodes).finally(()=>{
+  // hide raw loading
+  setTimeout(()=>{
+    hideLoading();
+  }, 300);
+});
+// Safety: if something blocks, forcibly hide loading after 5s
+setTimeout(()=>{ 
+  hideLoading(); 
+}, 5000);
+
+
+// pan / click handling (mouse)
+let mouseDown = false, mouseStart = null, mousePanned = false;
+canvas.addEventListener('mousedown', e=>{ mouseDown = true; mouseStart = {x:e.clientX, y:e.clientY}; mousePanned = false; });
+window.addEventListener('mousemove', e=>{
+  if(!mouseDown) return;
+  const dx = e.clientX - mouseStart.x, dy = e.clientY - mouseStart.y;
+  if(!mousePanned && Math.hypot(dx,dy) > 6) mousePanned = true;
+  if(mousePanned){ cam.x -= dx; cam.y -= dy; mouseStart = {x:e.clientX, y:e.clientY}; }
+});
+window.addEventListener('mouseup', e=>{ if(mouseDown && !mousePanned){ /* let click handler run */ } mouseDown = false; mousePanned = false; });
+
+// touch: single-finger tap = select, drag = pan
+let touchState = null;
+canvas.addEventListener('touchstart', e=>{
+  if(e.touches.length===1){ const t = e.touches[0]; const rect = canvas.getBoundingClientRect(); touchState = {x:t.clientX-rect.left, y:t.clientY-rect.top, screenX:t.clientX, screenY:t.clientY, time:Date.now(), panned:false}; }
+  else if(e.touches.length===2){ // two-finger pan
+    const t0 = e.touches[0], t1 = e.touches[1]; touchState = {x: (t0.clientX+t1.clientX)/2, y:(t0.clientY+t1.clientY)/2, screenX:(t0.clientX+t1.clientX)/2, screenY:(t0.clientY+t1.clientY)/2, panned:false}; }
+});
+canvas.addEventListener('touchmove', e=>{
+  if(!touchState) return;
+  if(e.touches.length>=1){ const t = e.touches[0]; const dx = t.clientX - touchState.screenX, dy = t.clientY - touchState.screenY; if(Math.hypot(dx,dy)>6){ touchState.panned = true; cam.x -= dx; cam.y -= dy; touchState.screenX = t.clientX; touchState.screenY = t.clientY; } }
+});
+canvas.addEventListener('touchend', e=>{
+  if(!touchState) return; if(!touchState.panned){ const item = findEntityAt(touchState.x,touchState.y); selectEntity(item); }
+  touchState = null;
+});
